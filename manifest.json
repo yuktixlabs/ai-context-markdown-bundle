@@ -1,6 +1,6 @@
 {
   "id": "ai-context-markdown-bundle",
-  "name": "AI Context & Markdown Bundle Exporter",
+  "name": "AI Context and Markdown Bundle Exporter",
   "version": "1.0.0",
   "minAppVersion": "1.4.0",
   "description": "Bundle notes, folders, and [[wikilinks]] into one token-counted Markdown or XML prompt for ChatGPT, Claude, and Gemini — 100% locally with API secret redaction.",
