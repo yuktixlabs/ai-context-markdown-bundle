@@ -1,0 +1,69 @@
+/* AI Context & Markdown Bundle Exporter — Yuktix Labs */
+.acmb-modal {
+  min-width: 340px;
+}
+
+.acmb-stats {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 12px;
+  margin: 10px 0 12px;
+  border-radius: 8px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  font-size: 0.9em;
+}
+
+.acmb-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72em;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: var(--background-modifier-border);
+  color: var(--text-normal);
+}
+
+.acmb-badge.pro {
+  background: #0f766e;
+  color: #ffffff;
+}
+
+.acmb-preview {
+  width: 100%;
+  min-height: 200px;
+  font-family: var(--font-monospace);
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 10px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary-alt);
+  color: var(--text-normal);
+  resize: vertical;
+}
+
+.acmb-btn-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+
+.acmb-btn-row button {
+  flex: 1;
+  min-width: 120px;
+}
+
+.acmb-pro-hint {
+  margin-top: 8px;
+  font-size: 0.85em;
+  color: var(--text-muted);
+}
+
+.acmb-secret-warn {
+  color: var(--text-warning);
+  font-weight: 600;
+}
