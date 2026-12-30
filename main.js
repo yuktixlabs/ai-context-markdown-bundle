@@ -1,5 +1,5 @@
 /*
- * AI Context & Markdown Bundle Exporter
+ * AI Context and Markdown Bundle Exporter
  * Zero-server Obsidian Community Plugin by Yuktix Labs (yuktixlabs@gmail.com)
  * 100% local vault bundling for ChatGPT, Claude & Gemini prompts.
  */
@@ -19,22 +19,26 @@ const {
 
 const CONFIG = {
   FREE_MAX_NOTES: 15,
+  MAX_GRAPH_NOTES: 250,
   PRICE_LABEL: '$15 once',
   DODO_API_BASE: 'https://live.dodopayments.com',
   DODO_PRODUCT_ID: 'pdt_0Nuqw15g3GzSZyzWXkB15',
-  DODO_CHECKOUT_URL: 'https://checkout.dodopayments.com/buy/pdt_0Nuqw15g3GzSZyzWXkB15?quantity=1'
+  DODO_CHECKOUT_URL: 'https://checkout.dodopayments.com/buy/pdt_0Nuqw15g3GzSZyzWXkB15?quantity=1',
+  FEEDBACK_URL: 'https://github.com/yuktixlabs/ai-context-markdown-bundle'
 };
 
 const DEFAULT_SETTINGS = {
   stripFrontmatter: true,
   outputFormat: 'markdown', // 'markdown' | 'xml'
   includeLinkedNotes: false,
-  linkDepth: 1,
+  linkDepth: 1, // 1 | 2 | 3 hops
+  includeBacklinks: false,
   redactSecrets: false,
   exportFolder: 'AI Bundles',
   licenseKey: '',
   instanceId: '',
-  proActive: false
+  proActive: false,
+  hasSeenReviewNudge: false
 };
 
 const SECRET_PATTERNS = [
@@ -83,7 +87,7 @@ function escapeXmlAttr(str) {
 
 function maskKey(key) {
   if (!key || key.length < 8) return '';
-  return `${key.slice(0, 4)}••••${key.slice(-4)}`;
+  return `${key.slice(0, 4)}****${key.slice(-4)}`;
 }
 
 class BundleModal extends Modal {
@@ -94,8 +98,10 @@ class BundleModal extends Modal {
     this.folderPath = initialFolder || '';
     this.bundleText = '';
     this.noteCount = 0;
+    this.expandedCount = 0;
     this.secretCount = 0;
     this.truncated = false;
+    this.graphCapped = false;
   }
 
   onOpen() {
@@ -106,7 +112,7 @@ class BundleModal extends Modal {
     const isPro = this.plugin.settings.proActive;
 
     const header = contentEl.createDiv({ cls: 'acmb-stats' });
-    header.createSpan({ text: 'AI Context & Markdown Bundle' });
+    header.createSpan({ text: 'AI Context and Markdown Bundle' });
     const badge = header.createSpan({ text: isPro ? 'PRO' : 'FREE', cls: isPro ? 'acmb-badge pro' : 'acmb-badge' });
     badge.setAttr('aria-label', isPro ? 'Pro Lifetime active' : 'Free tier');
 
@@ -154,9 +160,12 @@ class BundleModal extends Modal {
         });
       });
 
+    let depthSetting = null;
+    let backlinksSetting = null;
+
     new Setting(contentEl)
       .setName('Expand [[wikilinks]] (Pro)')
-      .setDesc('Automatically include linked notes 1 hop deep.')
+      .setDesc('Follow linked notes using BFS graph expansion with cycle protection.')
       .addToggle((t) => {
         t.setValue(isPro && this.plugin.settings.includeLinkedNotes);
         t.onChange(async (val) => {
@@ -167,13 +176,52 @@ class BundleModal extends Modal {
           }
           this.plugin.settings.includeLinkedNotes = val;
           await this.plugin.saveSettings();
+          if (depthSetting) depthSetting.settingEl.toggle(val);
+          if (backlinksSetting) backlinksSetting.settingEl.toggle(val);
           await this.rebuild();
         });
       });
 
+    depthSetting = new Setting(contentEl)
+      .setName('Wikilink hop depth (Pro)')
+      .setDesc('How many levels deep to follow [[wikilinks]] from your starting notes (capped at 250 notes).')
+      .addDropdown((dd) => {
+        dd.addOption('1', '1 level (direct links only)');
+        dd.addOption('2', '2 levels (links of links)');
+        dd.addOption('3', '3 levels (deep graph)');
+        const currentDepth = Math.min(3, Math.max(1, Number(this.plugin.settings.linkDepth) || 1));
+        dd.setValue(String(currentDepth));
+        dd.onChange(async (val) => {
+          this.plugin.settings.linkDepth = Math.min(3, Math.max(1, Number(val) || 1));
+          await this.plugin.saveSettings();
+          await this.rebuild();
+        });
+      });
+
+    backlinksSetting = new Setting(contentEl)
+      .setName('Include backlinks (Pro)')
+      .setDesc('Also pull older notes that link into your selected notes at each hop.')
+      .addToggle((t) => {
+        t.setValue(isPro && this.plugin.settings.includeBacklinks);
+        t.onChange(async (val) => {
+          if (val && !isPro) {
+            new Notice('Backlink expansion is a Pro feature ($15 once).');
+            t.setValue(false);
+            return;
+          }
+          this.plugin.settings.includeBacklinks = val;
+          await this.plugin.saveSettings();
+          await this.rebuild();
+        });
+      });
+
+    const showGraphOpts = isPro && this.plugin.settings.includeLinkedNotes;
+    depthSetting.settingEl.toggle(showGraphOpts);
+    backlinksSetting.settingEl.toggle(showGraphOpts);
+
     new Setting(contentEl)
-      .setName('Redact API keys & secrets (Pro)')
-      .setDesc('Masks OpenAI, Anthropic, AWS, GitHub, Slack & Stripe keys.')
+      .setName('Redact API keys and secrets (Pro)')
+      .setDesc('Masks OpenAI, Anthropic, AWS, GitHub, Slack, Google, and Stripe keys.')
       .addToggle((t) => {
         t.setValue(isPro && this.plugin.settings.redactSecrets);
         t.onChange(async (val) => {
@@ -201,6 +249,7 @@ class BundleModal extends Modal {
       }
       await navigator.clipboard.writeText(this.bundleText);
       new Notice(`Copied ${this.noteCount} note(s) (~${estimateTokens(this.bundleText).toLocaleString()} tokens)!`);
+      await this.maybeShowReviewNudge();
     });
 
     const saveBtn = btnRow.createEl('button', { text: isPro ? 'Save .md to Vault' : 'Save .md (Pro)' });
@@ -215,6 +264,30 @@ class BundleModal extends Modal {
     this.hintEl = contentEl.createDiv({ cls: 'acmb-pro-hint' });
 
     this.rebuild();
+  }
+
+  async maybeShowReviewNudge() {
+    if (this.plugin.settings.hasSeenReviewNudge) return;
+    this.plugin.settings.hasSeenReviewNudge = true;
+    await this.plugin.saveSettings();
+    const frag = document.createDocumentFragment();
+    frag.appendText('Bundle exported! If this saved you time, feel free to share feedback or a quick rating at ');
+    const link = frag.createEl('a', { text: 'github.com/yuktixlabs', href: CONFIG.FEEDBACK_URL });
+    link.setAttr('target', '_blank');
+    new Notice(frag, 8000);
+  }
+
+  buildReverseLinkMap() {
+    const reverse = new Map();
+    const resolved = this.app.metadataCache.resolvedLinks || {};
+    for (const [srcPath, targets] of Object.entries(resolved)) {
+      if (!targets) continue;
+      for (const destPath of Object.keys(targets)) {
+        if (!reverse.has(destPath)) reverse.set(destPath, []);
+        reverse.get(destPath).push(srcPath);
+      }
+    }
+    return reverse;
   }
 
   collectFiles() {
@@ -235,19 +308,60 @@ class BundleModal extends Modal {
       files = allMd.slice();
     }
 
-    // Optional 1-hop wikilink expansion (Pro)
-    if (isPro && this.plugin.settings.includeLinkedNotes) {
-      const seen = new Set(files.map((f) => f.path));
+    this.expandedCount = 0;
+    this.graphCapped = false;
+
+    // Multi-hop BFS wikilink + optional backlink expansion (Pro)
+    if (isPro && this.plugin.settings.includeLinkedNotes && this.scope !== 'vault') {
+      const maxDepth = Math.min(3, Math.max(1, Number(this.plugin.settings.linkDepth) || 1));
+      const useBacklinks = Boolean(this.plugin.settings.includeBacklinks);
       const cache = this.app.metadataCache;
-      const snapshot = files.slice();
-      for (const f of snapshot) {
-        const meta = cache.getFileCache(f);
-        if (!meta || !meta.links) continue;
-        for (const link of meta.links) {
-          const dest = cache.getFirstLinkpathDest(link.link, f.path);
-          if (dest instanceof TFile && dest.extension === 'md' && !seen.has(dest.path)) {
-            seen.add(dest.path);
-            files.push(dest);
+      const reverseMap = useBacklinks ? this.buildReverseLinkMap() : null;
+      const seen = new Set(files.map((f) => f.path));
+      const queue = files.map((f) => ({ file: f, depth: 0 }));
+
+      while (queue.length > 0) {
+        if (files.length >= CONFIG.MAX_GRAPH_NOTES) {
+          this.graphCapped = true;
+          break;
+        }
+        const { file: current, depth } = queue.shift();
+        if (depth >= maxDepth) continue;
+
+        // Forward [[wikilinks]]
+        const meta = cache.getFileCache(current);
+        if (meta && meta.links) {
+          for (const link of meta.links) {
+            if (files.length >= CONFIG.MAX_GRAPH_NOTES) {
+              this.graphCapped = true;
+              break;
+            }
+            const dest = cache.getFirstLinkpathDest(link.link, current.path);
+            if (dest instanceof TFile && dest.extension === 'md' && !seen.has(dest.path)) {
+              seen.add(dest.path);
+              files.push(dest);
+              this.expandedCount += 1;
+              queue.push({ file: dest, depth: depth + 1 });
+            }
+          }
+        }
+
+        // Incoming backlinks
+        if (useBacklinks && reverseMap && !this.graphCapped) {
+          const sources = reverseMap.get(current.path) || [];
+          for (const srcPath of sources) {
+            if (files.length >= CONFIG.MAX_GRAPH_NOTES) {
+              this.graphCapped = true;
+              break;
+            }
+            if (seen.has(srcPath)) continue;
+            const srcFile = this.app.vault.getAbstractFileByPath(srcPath);
+            if (srcFile instanceof TFile && srcFile.extension === 'md') {
+              seen.add(srcFile.path);
+              files.push(srcFile);
+              this.expandedCount += 1;
+              queue.push({ file: srcFile, depth: depth + 1 });
+            }
           }
         }
       }
@@ -301,10 +415,16 @@ class BundleModal extends Modal {
     const tokens = estimateTokens(this.bundleText);
 
     this.statsEl.empty();
-    this.statsEl.createSpan({ text: `${this.noteCount} notes • ${words.toLocaleString()} words • ~${tokens.toLocaleString()} tokens` });
+    let statsLabel = `${this.noteCount} notes`;
+    if (this.expandedCount > 0) {
+      statsLabel += ` (+${this.expandedCount} linked)`;
+    }
+    statsLabel += ` | ${words.toLocaleString()} words | ~${tokens.toLocaleString()} tokens`;
+    this.statsEl.createSpan({ text: statsLabel });
+
     if (totalSecrets > 0) {
       const warn = this.statsEl.createSpan({
-        text: (isPro && this.plugin.settings.redactSecrets) ? `🔒 ${totalSecrets} secret(s) redacted` : `⚠ ${totalSecrets} secret(s) detected`,
+        text: (isPro && this.plugin.settings.redactSecrets) ? `${totalSecrets} secret(s) redacted` : `Warning: ${totalSecrets} secret(s) detected`,
         cls: 'acmb-secret-warn'
       });
       warn.setAttr('title', 'Detected possible API keys inside bundled notes.');
@@ -312,10 +432,12 @@ class BundleModal extends Modal {
 
     this.previewEl.value = this.bundleText || 'No Markdown notes found for this scope.';
 
-    if (this.truncated) {
-      this.hintEl.setText(`Free tier capped at ${CONFIG.FREE_MAX_NOTES} notes. Activate Pro (${CONFIG.PRICE_LABEL}) in plugin settings for unlimited vault bundles, XML tags, [[wikilink]] expansion, and secret redaction.`);
+    if (this.graphCapped) {
+      this.hintEl.setText(`Graph expansion capped at ${CONFIG.MAX_GRAPH_NOTES} notes to keep Obsidian fast. Lower hop depth or scope to a smaller folder if needed.`);
+    } else if (this.truncated) {
+      this.hintEl.setText(`Free tier capped at ${CONFIG.FREE_MAX_NOTES} notes. Activate Pro (${CONFIG.PRICE_LABEL}) in plugin settings for unlimited vault bundles, XML tags, multi-hop [[wikilink]] and backlink expansion, and secret redaction.`);
     } else if (!isPro) {
-      this.hintEl.setText(`Upgrade to Pro Lifetime (${CONFIG.PRICE_LABEL}) in plugin settings to unlock unlimited notes, XML tags, [[wikilink]] graph expansion, and API key redaction.`);
+      this.hintEl.setText(`Upgrade to Pro Lifetime (${CONFIG.PRICE_LABEL}) in plugin settings to unlock unlimited notes, XML tags, multi-hop [[wikilink]] and backlink expansion, and API key redaction.`);
     } else {
       this.hintEl.setText('All processing stays 100% local on your device.');
     }
@@ -335,6 +457,7 @@ class BundleModal extends Modal {
     const outPath = `${folder}/bundle-${stamp}.md`;
     await this.app.vault.create(outPath, this.bundleText);
     new Notice(`Saved bundle to ${outPath}`);
+    await this.maybeShowReviewNudge();
   }
 
   onClose() {
@@ -351,7 +474,7 @@ class AiContextSettingTab extends PluginSettingTab {
   display() {
     const { containerEl } = this;
     containerEl.empty();
-    containerEl.createEl('h2', { text: 'AI Context & Markdown Bundle Exporter' });
+    containerEl.createEl('h2', { text: 'AI Context and Markdown Bundle Exporter' });
 
     const isPro = this.plugin.settings.proActive;
 
@@ -359,8 +482,8 @@ class AiContextSettingTab extends PluginSettingTab {
       .setName('Pro Lifetime License')
       .setDesc(
         isPro
-          ? `Active (${maskKey(this.plugin.settings.licenseKey)}) — Unlimited notes, XML tags, [[wikilink]] expansion, secret redaction & vault save unlocked.`
-          : `Unlock unlimited notes per bundle, [[wikilink]] expansion, XML prompt tags, secret redaction & saving .md bundles (${CONFIG.PRICE_LABEL}).`
+          ? `Active (${maskKey(this.plugin.settings.licenseKey)}) - Unlimited notes, XML tags, multi-hop [[wikilink]] and backlink expansion, secret redaction, and vault save unlocked.`
+          : `Unlock unlimited notes per bundle, multi-hop [[wikilink]] and backlink expansion, XML prompt tags, secret redaction, and saving .md bundles (${CONFIG.PRICE_LABEL}).`
       )
       .addButton((btn) => {
         if (isPro) {
@@ -393,12 +516,36 @@ class AiContextSettingTab extends PluginSettingTab {
     }
 
     new Setting(containerEl)
+      .setName('Default wikilink hop depth (Pro)')
+      .setDesc('Default traversal depth (1-3 levels) when [[wikilink]] expansion is enabled.')
+      .addDropdown((dd) => {
+        dd.addOption('1', '1 level');
+        dd.addOption('2', '2 levels');
+        dd.addOption('3', '3 levels');
+        const currentDepth = Math.min(3, Math.max(1, Number(this.plugin.settings.linkDepth) || 1));
+        dd.setValue(String(currentDepth));
+        dd.onChange(async (val) => {
+          this.plugin.settings.linkDepth = Math.min(3, Math.max(1, Number(val) || 1));
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
       .setName('Default export folder (Pro)')
       .setDesc('Where saved bundle .md files are created inside your vault.')
       .addText((t) => {
         t.setValue(this.plugin.settings.exportFolder).onChange(async (val) => {
           this.plugin.settings.exportFolder = val.trim() || 'AI Bundles';
           await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName('Feedback and reviews')
+      .setDesc('Found a bug or have a feature request? Share feedback or rate the plugin.')
+      .addButton((btn) => {
+        btn.setButtonText('Rate / Review Us').onClick(() => {
+          window.open(CONFIG.FEEDBACK_URL, '_blank');
         });
       });
   }
