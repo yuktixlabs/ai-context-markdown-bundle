@@ -4,6 +4,7 @@ Bundle Obsidian notes, folders, linked `[[wikilinks]]`, and backlinks into a sin
 
 ## What You Get (Free)
 - Bundle the **active note** or **active folder** (up to 15 notes per bundle)
+- **Interactive note checklist** - see every note pulled in and untick any note before copying
 - Strip YAML frontmatter cleanly before copying
 - Live **note count, word count, and approximate token estimate**
 - Built-in **API key leak warning** (detects OpenAI, Anthropic, AWS, GitHub, Slack, Google, and Stripe keys)
@@ -13,7 +14,7 @@ Bundle Obsidian notes, folders, linked `[[wikilinks]]`, and backlinks into a sin
 ## Pro Lifetime ($15 One-Time via Dodo Payments)
 - **Unlimited notes per bundle** (including entire vault export)
 - **Configurable `[[wikilink]]` hop depth (`1`, `2`, or `3` levels)** with cycle protection and live added-note count
-- **Optional backlinks expansion** to catch older, forgotten notes linking into your active notes
+- **Optional backlinks expansion** to catch older, forgotten notes linking into your active notes (labeled `link` / `backlink` in the checklist so you can untick anything noisy)
 - **XML `<context><document>` prompt tags** for sharper Claude/ChatGPT/Gemini grounding
 - **One-click API key & secret redaction** before pasting into any AI chat
 - **Save bundle `.md` directly to your vault**

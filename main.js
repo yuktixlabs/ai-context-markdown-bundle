@@ -81,6 +81,11 @@ function estimateTokens(text) {
   return Math.ceil(text.length / 4);
 }
 
+function formatCompactTokens(tokens) {
+  if (tokens >= 1000) return `~${(tokens / 1000).toFixed(1)}kt`;
+  return `~${tokens}t`;
+}
+
 function escapeXmlAttr(str) {
   return String(str || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
@@ -102,6 +107,11 @@ class BundleModal extends Modal {
     this.secretCount = 0;
     this.truncated = false;
     this.graphCapped = false;
+    this.allCandidates = [];
+    this.fileMeta = new Map(); // path -> { reason: 'selected'|'link'|'backlink', depth: number }
+    this.fileStats = new Map(); // path -> { tokens: number, secrets: number, body: string }
+    this.excludedPaths = new Set();
+    this.filterQuery = '';
   }
 
   onOpen() {
@@ -126,6 +136,7 @@ class BundleModal extends Modal {
         dd.setValue(this.scope);
         dd.onChange(async (val) => {
           this.scope = val;
+          this.excludedPaths.clear();
           await this.rebuild();
         });
       });
@@ -237,6 +248,35 @@ class BundleModal extends Modal {
       });
 
     this.statsEl = contentEl.createDiv({ cls: 'acmb-stats' });
+
+    // Interactive note checklist panel (untick, filter, spot per-note tokens & secrets)
+    this.notePanelEl = contentEl.createDiv({ cls: 'acmb-note-panel' });
+    const panelHead = this.notePanelEl.createDiv({ cls: 'acmb-note-panel-head' });
+    this.notePanelTitleEl = panelHead.createSpan({ text: 'Included notes' });
+    const actions = panelHead.createDiv({ cls: 'acmb-note-actions' });
+    const allBtn = actions.createEl('button', { text: 'Select all', cls: 'acmb-link-btn' });
+    allBtn.addEventListener('click', () => {
+      this.excludedPaths.clear();
+      this.renderBundleFromCache();
+    });
+    const noneBtn = actions.createEl('button', { text: 'Clear all', cls: 'acmb-link-btn' });
+    noneBtn.addEventListener('click', () => {
+      for (const f of this.allCandidates) this.excludedPaths.add(f.path);
+      this.renderBundleFromCache();
+    });
+
+    this.filterInputEl = this.notePanelEl.createEl('input', {
+      type: 'search',
+      cls: 'acmb-note-filter',
+      placeholder: 'Filter notes by name or folder...'
+    });
+    this.filterInputEl.addEventListener('input', () => {
+      this.filterQuery = this.filterInputEl.value.trim().toLowerCase();
+      this.renderNoteChecklist(this.noteCount);
+    });
+
+    this.noteListEl = this.notePanelEl.createDiv({ cls: 'acmb-note-list' });
+
     this.previewEl = contentEl.createEl('textarea', { cls: 'acmb-preview' });
     this.previewEl.setAttr('readonly', 'true');
 
@@ -295,6 +335,7 @@ class BundleModal extends Modal {
     const allMd = this.app.vault.getMarkdownFiles();
     const isPro = this.plugin.settings.proActive;
     let files = [];
+    this.fileMeta = new Map();
 
     if (this.scope === 'active') {
       if (activeFile) files = [activeFile];
@@ -308,7 +349,10 @@ class BundleModal extends Modal {
       files = allMd.slice();
     }
 
-    this.expandedCount = 0;
+    for (const f of files) {
+      this.fileMeta.set(f.path, { reason: 'selected', depth: 0 });
+    }
+
     this.graphCapped = false;
 
     // Multi-hop BFS wikilink + optional backlink expansion (Pro)
@@ -340,7 +384,7 @@ class BundleModal extends Modal {
             if (dest instanceof TFile && dest.extension === 'md' && !seen.has(dest.path)) {
               seen.add(dest.path);
               files.push(dest);
-              this.expandedCount += 1;
+              this.fileMeta.set(dest.path, { reason: 'link', depth: depth + 1 });
               queue.push({ file: dest, depth: depth + 1 });
             }
           }
@@ -359,7 +403,7 @@ class BundleModal extends Modal {
             if (srcFile instanceof TFile && srcFile.extension === 'md') {
               seen.add(srcFile.path);
               files.push(srcFile);
-              this.expandedCount += 1;
+              this.fileMeta.set(srcFile.path, { reason: 'backlink', depth: depth + 1 });
               queue.push({ file: srcFile, depth: depth + 1 });
             }
           }
@@ -377,33 +421,108 @@ class BundleModal extends Modal {
     return files;
   }
 
-  async rebuild() {
-    const files = this.collectFiles();
-    const isPro = this.plugin.settings.proActive;
-    const format = isPro ? this.plugin.settings.outputFormat : 'markdown';
-    const chunks = [];
-    let totalSecrets = 0;
+  renderNoteChecklist(includedCount) {
+    this.noteListEl.empty();
+    const total = this.allCandidates.length;
+    this.notePanelTitleEl.setText(`Included notes (${includedCount} of ${total})`);
+    this.notePanelEl.toggle(total > 0);
+    if (this.filterInputEl) {
+      this.filterInputEl.toggle(total > 5);
+    }
 
-    for (const file of files) {
+    const isPro = this.plugin.settings.proActive;
+    const redacted = isPro && this.plugin.settings.redactSecrets;
+    const visible = this.filterQuery
+      ? this.allCandidates.filter((f) => f.path.toLowerCase().includes(this.filterQuery))
+      : this.allCandidates;
+
+    for (const file of visible) {
+      const isExcluded = this.excludedPaths.has(file.path);
+      const row = this.noteListEl.createEl('label', {
+        cls: isExcluded ? 'acmb-note-row excluded' : 'acmb-note-row'
+      });
+
+      const cb = row.createEl('input', { type: 'checkbox' });
+      cb.checked = !isExcluded;
+      cb.addEventListener('change', () => {
+        if (cb.checked) {
+          this.excludedPaths.delete(file.path);
+        } else {
+          this.excludedPaths.add(file.path);
+        }
+        this.renderBundleFromCache();
+      });
+
+      const pathSpan = row.createSpan({ text: file.path, cls: 'acmb-note-path' });
+      pathSpan.setAttr('title', file.path);
+
+      const stat = this.fileStats.get(file.path);
+      if (stat && stat.secrets > 0 && !redacted) {
+        const pill = row.createSpan({ text: `key x${stat.secrets}`, cls: 'acmb-secret-pill' });
+        pill.setAttr('title', 'Possible API key or secret detected in this note.');
+      }
+
+      if (stat) {
+        row.createSpan({ text: formatCompactTokens(stat.tokens), cls: 'acmb-note-tokens' });
+      }
+
+      const info = this.fileMeta.get(file.path);
+      if (info && (info.reason === 'link' || info.reason === 'backlink')) {
+        const label = info.depth > 0 ? `${info.reason} L${info.depth}` : info.reason;
+        row.createSpan({ text: label, cls: `acmb-source-tag ${info.reason}` });
+      }
+    }
+  }
+
+  async rebuild() {
+    this.allCandidates = this.collectFiles();
+    this.fileStats = new Map();
+    const isPro = this.plugin.settings.proActive;
+
+    for (const file of this.allCandidates) {
       let body = await this.app.vault.cachedRead(file);
       if (this.plugin.settings.stripFrontmatter) {
         body = stripYamlFrontmatter(body);
       }
       body = body.trim();
-      const found = countSecrets(body);
-      totalSecrets += found;
-      if (isPro && this.plugin.settings.redactSecrets && found > 0) {
+      const secrets = countSecrets(body);
+      if (isPro && this.plugin.settings.redactSecrets && secrets > 0) {
         body = redactText(body).text;
       }
+      this.fileStats.set(file.path, {
+        body,
+        tokens: estimateTokens(body),
+        secrets
+      });
+    }
+
+    this.renderBundleFromCache();
+  }
+
+  renderBundleFromCache() {
+    const activeFiles = this.allCandidates.filter((f) => !this.excludedPaths.has(f.path));
+    const isPro = this.plugin.settings.proActive;
+    const format = isPro ? this.plugin.settings.outputFormat : 'markdown';
+    const chunks = [];
+    let totalSecrets = 0;
+    let expandedIncluded = 0;
+
+    for (const file of activeFiles) {
+      const info = this.fileMeta.get(file.path);
+      if (info && (info.reason === 'link' || info.reason === 'backlink')) expandedIncluded += 1;
+
+      const stat = this.fileStats.get(file.path) || { body: '', secrets: 0 };
+      totalSecrets += stat.secrets;
 
       if (format === 'xml') {
-        chunks.push(`<document path="${escapeXmlAttr(file.path)}">\n${body}\n</document>`);
+        chunks.push(`<document path="${escapeXmlAttr(file.path)}">\n${stat.body}\n</document>`);
       } else {
-        chunks.push(`# ${file.path}\n\n${body}`);
+        chunks.push(`# ${file.path}\n\n${stat.body}`);
       }
     }
 
-    this.noteCount = files.length;
+    this.noteCount = activeFiles.length;
+    this.expandedCount = expandedIncluded;
     this.secretCount = totalSecrets;
     if (format === 'xml') {
       this.bundleText = chunks.length ? `<context>\n${chunks.join('\n\n')}\n</context>` : '';
@@ -430,10 +549,11 @@ class BundleModal extends Modal {
       warn.setAttr('title', 'Detected possible API keys inside bundled notes.');
     }
 
-    this.previewEl.value = this.bundleText || 'No Markdown notes found for this scope.';
+    this.renderNoteChecklist(this.noteCount);
+    this.previewEl.value = this.bundleText || (this.allCandidates.length ? 'All notes unchecked. Tick at least one note above.' : 'No Markdown notes found for this scope.');
 
     if (this.graphCapped) {
-      this.hintEl.setText(`Graph expansion capped at ${CONFIG.MAX_GRAPH_NOTES} notes to keep Obsidian fast. Lower hop depth or scope to a smaller folder if needed.`);
+      this.hintEl.setText(`Graph expansion capped at ${CONFIG.MAX_GRAPH_NOTES} notes to keep Obsidian fast. Lower hop depth or untick noisy notes above.`);
     } else if (this.truncated) {
       this.hintEl.setText(`Free tier capped at ${CONFIG.FREE_MAX_NOTES} notes. Activate Pro (${CONFIG.PRICE_LABEL}) in plugin settings for unlimited vault bundles, XML tags, multi-hop [[wikilink]] and backlink expansion, and secret redaction.`);
     } else if (!isPro) {
